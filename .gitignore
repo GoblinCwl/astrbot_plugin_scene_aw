@@ -6,3 +6,5 @@ __pycache__/
 data/cmd_config.json
 data/new_app_notifications.json
 data/temp/
+data/devices.json
+data/devices.tmp

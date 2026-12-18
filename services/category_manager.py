@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .aw_client import ActivityWatchClient
-
 
 MAIN_CATEGORIES = (
     "编程",
@@ -37,13 +35,10 @@ class CategoryManager:
     def __init__(
         self,
         aw: ActivityWatchClient,
-        category_sync_aw: ActivityWatchClient | None = None,
         bootstrap_days: int = 14,
         main_categories: tuple[str, ...] = MAIN_CATEGORIES,
     ):
         self.aw = aw
-        # 此服务仅用于写入完整 category_sets，不参与读取和分类判断。
-        self.category_sync_aw = category_sync_aw
         self.bootstrap_days = bootstrap_days
         self.main_categories = tuple(main_categories)
 
@@ -58,49 +53,14 @@ class CategoryManager:
         self.app_titles: dict[str, list[str]] = {}
         self._write_lock = asyncio.Lock()
 
-    async def bootstrap(
-        self,
-        window_bucket_id: str,
-    ) -> None:
-        await self.reload_categories()
-
-        now = datetime.now(timezone.utc)
-        start = now - timedelta(days=self.bootstrap_days)
-
-        events = await self.aw.get_events(
-            window_bucket_id,
-            start,
-            now,
-        )
-
-        self.apps = set()
-        title_sets: dict[str, set[str]] = {}
-
-        for event in events:
-            data = event.get("data") or {}
-
-            app = str(data.get("app", "")).strip()
-            title = str(data.get("title", "")).strip()
-
-            if not app:
-                continue
-
-            self.apps.add(app)
-
-            if title:
-                title_sets.setdefault(app, set()).add(title)
-
-        self.app_titles = {
-            app: sorted(titles)[:10]
-            for app, titles in title_sets.items()
-        }
-
-        self._reclassify_apps()
-
     async def reload_categories(self) -> None:
-        raw_sets = await self.aw.get_setting("category_sets")
-        raw_active_ids = await self.aw.get_setting("active_set_ids")
+        self.load_settings(await self.aw.get_settings())
 
+    def load_settings(self, settings):
+        raw_sets = settings.get("category_sets", [])
+        raw_active_ids = settings.get("active_set_ids", [])
+        if not any(c.get("id") in raw_active_ids for c in raw_sets):
+            raise ValueError("中心服务器未启用分类集")
         # ActivityWatch v0.14 两个接口均直接返回裸数组。
         self.category_sets = (
             [dict(item) for item in raw_sets if isinstance(item, dict)]
@@ -163,17 +123,6 @@ class CategoryManager:
 
         # v0.14 的 POST 会整体替换，必须回写完整 CategorySet 数组。
         await self.aw.update_setting("category_sets", category_sets)
-        if self.category_sync_aw is not None:
-            await self.category_sync_aw.update_setting(
-                "category_sets",
-                category_sets,
-            )
-            # 分类集定义本身不足以让 AW Web 参与统计；同步激活集，
-            # 让目标服务器同样启用当前使用的 CategorySet。
-            await self.category_sync_aw.update_setting(
-                "active_set_ids",
-                self.active_set_ids,
-            )
 
     def _rule_regex(self, category: dict[str, Any]) -> str | None:
         rule = category.get("rule") or {}
@@ -474,10 +423,7 @@ class CategoryManager:
 
         known_app_items = []
 
-        category_counts = {
-            category: 0
-            for category in self.main_categories
-        }
+        category_counts = dict.fromkeys(self.main_categories, 0)
 
         for app in sorted(self.known_apps):
             category = self.category_for_app(app)

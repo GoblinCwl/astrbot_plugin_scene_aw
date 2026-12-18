@@ -1,15 +1,9 @@
 {
-  "aw_base_url": {
-    "description": "ActivityWatch HTTP API 地址",
+  "category_sync_aw_base_url": {
+    "description": "ActivityWatch 中心服务器",
     "type": "string",
     "default": "http://127.0.0.1:5600",
-    "hint": "填写 AstrBot 运行环境能够访问的 ActivityWatch Server 地址；Docker 部署通常需要改为宿主机地址。"
-  },
-  "category_sync_aw_base_url": {
-    "description": "同步到分类服务器",
-    "type": "string",
-    "default": "",
-    "hint": "可选。留空时不执行同步；填写后，每次分类写入都会将完整 category_sets 及 active_set_ids POST 到该 ActivityWatch Server。"
+    "hint": "用于发现设备、读写分类和汇总历史活动。在插件面板管理各设备的实时连接。"
   },
   "scan_interval_seconds": {
     "description": "ActivityWatch 增量扫描间隔（秒）",
@@ -110,8 +104,8 @@
   "new_app_notification_template": {
     "description": "新应用提醒模板",
     "type": "text",
-    "default": "发现以下 {count} 个未分类应用：\n\n{items}\n\n请确认建议分类，或者告诉我要调整成什么分类。",
-    "hint": "支持 {count}、{items}、{categories}；{items} 已包含应用名称、建议和置信度。"
+    "default": "在「{device}」发现以下 {count} 个未分类应用：\n\n{items}\n\n请确认建议分类，或者告诉我要调整成什么分类。",
+    "hint": "支持 {device}（设备别名或主机名）、{count}、{items}、{categories}；{items} 已包含应用名称、建议和置信度。"
   },
   "scene_llm_provider_id": {
     "description": "Scene 分析模型",

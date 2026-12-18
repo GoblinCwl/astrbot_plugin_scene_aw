@@ -43,18 +43,32 @@ pip install -r data/plugins/astrbot_plugin_scene_aw/requirements.txt
 ## 快速配置
 
 1. 启动 ActivityWatch，并确认 AstrBot 所在环境可以访问其 HTTP API。
-2. 设置 `aw_base_url`；非容器部署通常可保留默认值。
+2. 设置 `category_sync_aw_base_url`，指向汇集各设备活动的中心服务器。
 3. 为 `scene_llm_provider_id` 选择一个 AstrBot LLM Provider。
 4. 如需自动维护应用分类，再设置 `category_llm_provider_id`。
 5. 重载插件，在插件管理页面打开本插件的管理面板检查连接与分类状态。
 6. 确认运行稳定后，再按需开启新应用主动提醒。
 
+## 多设备与历史汇总
+
+插件按中心服务器窗口数据桶的 `hostname` 发现设备，默认直连 `http://<hostname>:5600`。在「活动设备」编辑别名、实时 API 地址、优先级和状态。别名只用于展示和提醒。上次在线记录插件成功访问设备的时间，同步数据时间取中心服务器最新窗口事件的结束时间。
+
+- 启用时实时采集并统计历史。停用时停止直连，保留历史。忽略时不再参与实时采集、历史汇总和新应用提醒。
+- 同一设备提供 `currentwindow` 和 `afkstatus` 两种数据桶，分别记录 `data.app` 和 `data.status`（`not-afk` 或 `afk`）。实时与历史共用优先级，数字越大越优先。历史重叠时段只归属一个设备，同优先级按主机名排序。
+- 实时采集仅对主设备进行场景分析。同优先级保留当前设备。优先级更高的设备持续活跃 30 秒后接管，当前设备离席时立即重选。短暂断连保留场景，超过心跳阈值才判定离线。
+- 分类统一读写中心服务器。插件不覆盖各终端的本地分类。中心服务器离线时使用缓存的设备和规则，暂停新应用提醒，恢复后补扫同步数据。
+
+下列接口通过 AstrBot 插件 API 调用，前缀为 `/api/v1/plugins/extensions/astrbot_plugin_scene_aw`。调用方在服务端使用 `X-API-Key`，不要将密钥或带窗口标题的原始状态直接发给访客。
+
+- `GET /dashboard/state` 保留原有字段，新增 `primary_device` 和 `devices`。无活跃设备时主设备为 null。
+- `GET /activity/summary?days=7&end=2026-12-18` 按北京时间返回截至指定日期的 1–31 个自然日，默认近 7 天含今天。可选 `device` 按 hostname 筛选。返回 `daily`、`totalSeconds`、`categories`（含应用明细）、`updatedAt` 和 `lastActivity`。仅统计非离席窗口，排除 LockApp.exe。重叠时段按优先级、主机名顺序归属，不应用实时切换等待时间。
+
+
 ## 主要配置
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `aw_base_url` | `http://127.0.0.1:5600` | AstrBot 可访问的 ActivityWatch Server 地址 |
-| `category_sync_aw_base_url` | 空 | 可选的分类同步 ActivityWatch Server；留空时不同步，每次分类写入时会 POST 完整 `category_sets` 和 `active_set_ids` |
+| `category_sync_aw_base_url` | `http://127.0.0.1:5600` | ActivityWatch 中心服务器，沿用原分类同步地址 |
 | `scan_interval_seconds` | `30` | ActivityWatch 增量扫描间隔，最小按 10 秒执行 |
 | `startup_lookback_minutes` | `10` | 启动首次扫描的回溯时间 |
 | `aw_offline_after_seconds` | `180` | 无 heartbeat 后判定离线的时间 |
@@ -72,7 +86,7 @@ pip install -r data/plugins/astrbot_plugin_scene_aw/requirements.txt
 
 ## 新应用提醒
 
-主动提醒默认关闭。启用前需要填写 `new_app_notification_unified_msg_origin`。插件发现尚未分类的新应用后，会等待一段安静时间，将多个应用合并为一条消息。
+插件检查所有启用设备及中心服务器的同步记录。同名应用合并提醒，模板支持 `{device}`、`{items}`、`{count}`、`{categories}`。旧模板未填 `{device}` 时在应用名后附加设备名称。主动提醒默认关闭。启用前需要填写 `new_app_notification_unified_msg_origin`。插件发现尚未分类的新应用后，会等待一段安静时间，将多个应用合并为一条消息。
 
 如果同时配置 Tavily、Category Provider 和分类提示词，插件会先尝试生成建议分类；否则仍会发送不含建议的提醒。Agent 只能在配置的目标会话中确认分类，且应用必须处于本次主动确认范围内。
 

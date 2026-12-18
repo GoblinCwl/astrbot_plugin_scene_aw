@@ -108,7 +108,7 @@ class SceneDetector:
         self._prune(now)
 
     def _prune(self, now: datetime) -> None:
-        cutoff = now - timedelta(seconds=self.profile_window_seconds)
+        cutoff = now - timedelta(seconds=max(3600, self.profile_window_seconds))
         while self.samples and self.samples[0]["end"] < cutoff:
             sample = self.samples.popleft()
             self._sample_keys.discard(sample["key"])
@@ -140,10 +140,13 @@ class SceneDetector:
         return max(0.0, seconds)
 
     def activity_clusters(self, now: datetime | None = None, *,
-                          include_communication: bool = False) -> list[dict[str, Any]]:
+                          include_communication: bool = False,
+                          window_seconds: int | None = None) -> list[dict[str, Any]]:
         now = now or datetime.now(timezone.utc)
         self._prune(now)
-        start = now - timedelta(seconds=self.profile_window_seconds)
+        start = now - timedelta(
+            seconds=self.profile_window_seconds if window_seconds is None else window_seconds
+        )
         grouped: dict[str, dict[str, Any]] = {}
         for sample in self.samples:
             category = sample["category"]
@@ -381,8 +384,11 @@ class SceneDetector:
         latest = max(active_samples, key=lambda item: item["end"])
         return min(now, latest["start"])
 
-    def current_profile(self, now: datetime | None = None) -> dict[str, float]:
-        clusters = self.activity_clusters(now, include_communication=True)
+    def current_profile(self, now: datetime | None = None, *,
+                        window_seconds: int | None = None) -> dict[str, float]:
+        clusters = self.activity_clusters(
+            now, include_communication=True, window_seconds=window_seconds
+        )
         total = sum(item["active_seconds"] for item in clusters)
         if total <= 0:
             return {}

@@ -462,7 +462,68 @@ async function copyText(value) {
   if (!copied) throw new Error("copy failed");
 }
 
+const devices = $("deviceList");
+const modes = { active: "启用", paused: "停用", ignored: "忽略" };
+const activityLabels = { ACTIVE: "活跃", AFK: "离席", UNKNOWN: "状态未知", OFFLINE: "心跳超时" };
+
+function renderDevices(data) {
+  $("centerState").textContent = data.center_online ? "中心服务器在线" : "中心服务器未连接";
+  if (devices.querySelector("form")) return;
+  devices.replaceChildren();
+  for (const d of data.device_settings || []) {
+    const row = document.createElement("div");
+    row.className = "device-row";
+    const active = d.mode === "active";
+    const status = !active ? modes[d.mode] : d.connected ? activityLabels[d.status] : "未连接";
+    const name = d.alias || d.name;
+    row.innerHTML = `
+      <div class="device-name"><strong>${escapeHtml(name)}</strong>
+        ${d.primary ? '<span class="badge">主设备</span>' : ""}
+        ${d.alias ? '<small>' + escapeHtml(d.name) + '</small>' : ""}</div>
+      <span class="${active && d.connected && d.status === "ACTIVE" ? "good" : "muted"}">${escapeHtml(status)}</span>
+      <span>${active && !d.connected ? `上次在线　${d.last_online ? fmtAge(d.last_online) : "暂无"}` : ""}</span>
+      <span>同步数据　${d.synced_at ? fmtAge(d.synced_at) : "暂无"}</span>
+      <span>优先级　${d.priority}</span>
+      <button type="button" class="classify-button">编辑</button>`;
+    row.querySelector("button").onclick = () => {
+      if (devices.querySelector("form")) return;
+      const form = document.createElement("form");
+      form.className = "device-form";
+      form.innerHTML = `
+        <label>别名<input name="alias" maxlength="64" placeholder="${escapeHtml(d.name)}"></label>
+        <label>实时 API 地址<input required type="url" name="url"></label>
+        <label>优先级<input required type="number" min="0" max="999" name="priority"></label>
+        <label>状态<select name="mode">
+          <option value="active">启用</option><option value="paused">停用 · 保留历史</option>
+          <option value="ignored">忽略 · 排除历史</option></select></label>
+        <div><button type="button">取消</button> <button type="submit">保存</button></div>
+        <output class="bad"></output>`;
+      for (const key of ["alias", "url", "priority", "mode"]) form.elements.namedItem(key).value = d[key];
+      row.after(form);
+      form.elements.namedItem("alias").focus();
+      form.querySelector("button").onclick = () => { form.remove(); refresh(); };
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(form));
+        const buttons = form.querySelectorAll("button");
+        buttons.forEach(b => b.disabled = true);
+        try {
+          await bridge.apiPost("dashboard/device", { ...values, name: d.name, priority: Number(values.priority) });
+          form.remove();
+          await refresh();
+        } catch (err) {
+          form.querySelector("output").textContent = err?.message || "保存失败";
+          buttons.forEach(b => b.disabled = false);
+        }
+      };
+    };
+    devices.append(row);
+  }
+  if (!devices.childElementCount) devices.textContent = "暂未发现设备";
+}
+
 function render(data) {
+  renderDevices(data);
   const health = data.health || {};
   const scene = data.scene || {};
   const focus = scene.current_focus || {};

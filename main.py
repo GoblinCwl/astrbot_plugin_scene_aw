@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -16,18 +17,17 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 from astrbot.core.agent.message import TextPart
 
-from .services.aw_client import ActivityWatchClient
+from .services.activity_gateway import SHANGHAI, Gateway, interval, stamp, window_host
 from .services.app_web_lookup import AppWebLookup
-from .services.collector import ActivityCollector
-from .services.category_manager import CategoryManager
+from .services.aw_client import ActivityWatchClient
 from .services.category_classifier import (
     CategoryClassifier,
     parse_category_definitions,
 )
-from .services.state_store import SceneState, SemanticThread
+from .services.category_manager import CategoryManager
 from .services.scene_detector import SceneDetector
 from .services.scene_interpreter import SceneInterpreter
-
+from .services.state_store import SceneState, SemanticThread
 
 PLUGIN_NAME = "astrbot_plugin_scene_aw"
 
@@ -84,21 +84,13 @@ class SceneAwPlugin(Star):
         self.started_at = datetime.now(timezone.utc)
 
         self.aw = ActivityWatchClient(
-            self.config.get(
-                "aw_base_url",
-                "http://127.0.0.1:5600",
-            )
+            str(self.config.get("category_sync_aw_base_url") or "http://127.0.0.1:5600").strip()
         )
-        category_sync_url = str(
-            self.config.get("category_sync_aw_base_url", "") or ""
-        ).strip()
-        self.category_sync_aw = (
-            ActivityWatchClient(category_sync_url)
-            if category_sync_url
-            else None
-        )
-
-        self.collector = ActivityCollector(self.aw)
+        self.gateway = Gateway(self.aw, Path(__file__).parent / "data" / "devices.json")
+        self._category_task = None
+        self._app_sources = {}
+        self._history_cursors = {}
+        self._discovered = asyncio.Event()
 
         self.category_definitions = parse_category_definitions(
             str(self.config.get("category_definitions", ""))
@@ -123,7 +115,6 @@ class SceneAwPlugin(Star):
 
         self.category_manager = CategoryManager(
             self.aw,
-            category_sync_aw=self.category_sync_aw,
             bootstrap_days=int(
                 self.config.get("category_bootstrap_days", 14)
             ),
@@ -188,7 +179,11 @@ class SceneAwPlugin(Star):
 
         self.aw_connected = False
         self.bucket_count = 0
-        self.last_aw_event_at: datetime | None = None
+        self._empty_detector = deepcopy(self.scene_detector)
+        self._device_detectors = {}
+        if self.gateway.cached_rules:
+            self.category_manager.load_settings(self.gateway.cached_rules)
+        self._scene_device = None
         self.aw_offline_after_seconds = max(
             self.scan_interval * 3,
             int(self.config.get("aw_offline_after_seconds", 180)),
@@ -234,6 +229,18 @@ class SceneAwPlugin(Star):
             dict[str, Any],
         ] = {}
 
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/dashboard/device",
+            self.update_device,
+            ["POST"],
+            "Edit an ActivityWatch device",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/activity/summary",
+            self.activity_summary,
+            ["GET"],
+            "ActivityWatch aggregated daily activity",
+        )
         context.register_web_api(
             f"/{PLUGIN_NAME}/dashboard/state",
             self.dashboard_state,
@@ -303,56 +310,93 @@ class SceneAwPlugin(Star):
                 return
 
             try:
-                raw_buckets = await self.aw.get_buckets()
+                self._scan_task = asyncio.create_task(self._scan_loop())
 
-                self.aw_connected = True
-                self.bucket_count = len(raw_buckets)
-
-                await self.collector.discover_buckets()
-
-                # 扫描器优先启动，Category/LLM 永远不能阻塞实时状态。
-                self._scan_task = asyncio.create_task(
-                    self._scan_loop()
-                )
-
-                logger.info(
-                    "[scene_aw] scanner started, buckets=%d groups=%s",
-                    self.bucket_count,
-                    ",".join(sorted(self.collector.buckets.keys())),
-                )
-
-                # Category 初始化单独后台运行。
-                asyncio.create_task(
-                    self._initialize_categories()
-                )
+                if not self._category_task or self._category_task.done():
+                    self._category_task = asyncio.create_task(self._center_loop())
 
             except Exception:
                 self.aw_connected = False
-                logger.exception(
-                    "[scene_aw] failed to start scanner"
-                )
+                logger.exception("[scene_aw] failed to start scanner")
+
+    def _observe(self, device, events):
+        for event in events:
+            app = str((event.get("data") or {}).get("app") or "").strip()
+            if app:
+                self._app_sources.setdefault(self._app_key(app), set()).add(device.name.casefold())
+        self.category_manager.observe_window_events(events)
+
+    def _app_devices(self, app):
+        sources = self._app_sources.get(self._app_key(app), set())
+        return [
+            d.label
+            for d in self.gateway.devices
+            if d.name.casefold() in sources and d.mode != "ignored"
+        ]
+
+    async def _refresh_center(self):
+        settings, buckets = await asyncio.gather(
+            self.aw.get_settings(), self.aw.get_buckets()
+        )
+        self.gateway.discover(buckets)
+        self._discovered.set()
+        rules = {k: settings[k] for k in ("category_sets", "active_set_ids")}
+        if not self.gateway.center_online or rules != self.gateway.cached_rules:
+            self.category_manager.load_settings(rules)
+            self.gateway.cached_rules = rules
+            for detector in self._device_detectors.values():
+                detector.reclassify(self.category_manager.category_for_app)
+        self.gateway.center_online = True
+        now = datetime.now(timezone.utc)
+        for device in list(self.gateway.devices):
+            if device.mode == "ignored":
+                continue
+            for key, meta in buckets.items():
+                if (window_host(key, meta) or "").casefold() != device.name.casefold():
+                    continue
+                try:
+                    await self._read_synced_apps(device, key, now)
+                except Exception:
+                    logger.exception(
+                        "[scene_aw] failed to read synced apps for %s", device.name
+                    )
+        self.gateway.save()
+
+    async def _read_synced_apps(self, device, key, now):
+        latest = await self.aw.latest(key)
+        if not latest:
+            return
+        last = min(now, interval(latest[0])[1])
+        cursor = self._history_cursors.get(key)
+        if cursor and last <= cursor:
+            return
+        start = (
+            cursor - timedelta(minutes=5)
+            if cursor
+            else now - timedelta(days=self.category_manager.bootstrap_days)
+        )
+        events = await self.aw.get_events(key, start, now) if start < now else []
+        if device in self.gateway.devices:
+            self._observe(device, events)
+            self._history_cursors[key] = last
+            device.synced_at = max(device.synced_at or "", stamp(last))
+
+    async def _center_loop(self):
+        while not self._stopping:
+            try:
+                await self._refresh_center()
+                if not self.category_state.get("initialized"):
+                    await self._initialize_categories()
+                self._update_pending_apps(datetime.now(timezone.utc))
+                await self._maybe_send_new_app_notification(datetime.now(timezone.utc))
+            except Exception:
+                if self.gateway.center_online or not self.gateway.cached_rules:
+                    logger.exception("[scene_aw] center refresh failed")
+                self.gateway.center_online = False
+            await asyncio.sleep(self.scan_interval)
 
     async def _initialize_categories(self):
-        logger.info("[scene_aw] category initialization started")
-
         try:
-            window_buckets = self.collector.buckets.get(
-                "window",
-                [],
-            )
-
-            if not window_buckets:
-                return
-
-            await self.category_manager.bootstrap(
-                window_buckets[0]
-            )
-
-            logger.info(
-                "[scene_aw] category bootstrap finished: apps=%d",
-                len(self.category_manager.apps),
-            )
-
             self.category_state = (
                 self.category_manager.dashboard_state()
             )
@@ -462,11 +506,8 @@ class SceneAwPlugin(Star):
             )
 
     async def _scan_loop(self):
-        cursor = (
-            datetime.now(timezone.utc)
-            - timedelta(minutes=self.startup_lookback_minutes)
-        )
-
+        if not self.gateway.devices:
+            await self._discovered.wait()
         startup_scene_pending = bool(
             self.config.get("scene_llm_on_startup", True)
         )
@@ -477,45 +518,50 @@ class SceneAwPlugin(Star):
             try:
                 now = datetime.now(timezone.utc)
 
-                data = await self.collector.collect(
-                    cursor,
-                    now,
-                )
-                self._record_recent_activities(data)
-
-                self.aw_connected = True
-                previous_aw_status = self.state.aw_status
-                latest_event_at = self._latest_event_at(data)
-                if latest_event_at:
-                    self.last_aw_event_at = max(
-                        latest_event_at,
-                        self.last_aw_event_at or latest_event_at,
+                primary = await self.gateway.scan(now, self.aw_offline_after_seconds, self.startup_lookback_minutes)
+                devices = self.gateway.devices
+                self.aw_connected = any(d.mode == "active" and d.cursor and not d.error for d in devices)
+                for device in devices:
+                    if device.mode == "active" and not device.error:
+                        self._observe(device, device.data.get("window", []))
+                self.bucket_count = sum(len(ids) for d in devices for ids in d.collector.buckets.values())
+                if primary is None:
+                    self.state.afk = any(d.status == "AFK" and not d.error for d in devices)
+                    self.state.aw_status = "AFK" if self.state.afk else "OFFLINE"
+                    self.state.current_focus = None
+                    if self.state.primary_scene or self.state.semantic_threads:
+                        self._clear_current_scene_for_afk(now)
+                    self.enhanced_context_events.clear()
+                    self.communication_state = {"active": False, "active_seconds": 0, "apps": []}
+                elif not primary.error:
+                    changed = primary is not self._scene_device
+                    reason = None
+                    if self.state.aw_status != "ACTIVE":
+                        reason = "returned_from_afk" if self.state.afk else "returned_from_offline"
+                    if changed:
+                        if self._scene_device is not None:
+                            reason = "device_changed"
+                        elif not startup_scene_pending:
+                            reason = None
+                        self._scene_device = primary
+                        device_key = primary.name.casefold()
+                        if device_key not in self._device_detectors:
+                            self._device_detectors[device_key] = deepcopy(self._empty_detector)
+                        self.scene_detector = self._device_detectors[device_key]
+                        self.state.current_focus = None
+                        self._clear_current_scene_for_afk(now)
+                        self.enhanced_context_events.clear()
+                        self.recent_activities.clear()
+                    self.state.aw_status = "ACTIVE"
+                    self._record_recent_activities(primary.data)
+                    attempted = await self._apply_scan(
+                        data=primary.data, now=now,
+                        force_scene_reason="startup" if startup_scene_pending else reason,
                     )
-                heartbeat_fresh = bool(
-                    self.last_aw_event_at
-                    and (now - self.last_aw_event_at).total_seconds()
-                    <= self.aw_offline_after_seconds
-                )
-                self.state.aw_status = "ACTIVE" if heartbeat_fresh else "OFFLINE"
-
-                force_scene_reason = None
-                if startup_scene_pending:
-                    force_scene_reason = "startup"
-                elif previous_aw_status == "OFFLINE" and heartbeat_fresh:
-                    force_scene_reason = "returned_from_offline"
-
-                startup_attempted = await self._apply_scan(
-                    data=data,
-                    now=now,
-                    force_scene_reason=force_scene_reason,
-                )
-                if startup_attempted:
-                    startup_scene_pending = False
-
+                    if attempted:
+                        startup_scene_pending = False
                 self.state.last_scan_at = now
                 self.state.updated_at = now
-
-                cursor = now
             except asyncio.CancelledError:
                 break
 
@@ -532,19 +578,9 @@ class SceneAwPlugin(Star):
             except asyncio.CancelledError:
                 break
 
-    async def _apply_scan(
-        self,
-        data: dict[str, list[dict[str, Any]]],
-        now: datetime,
-        force_scene_reason: str | None = None,
-    ):
-        new_apps = self.category_manager.observe_window_events(
-            data.get("window", [])
-        )
-        unknown_keys = {
-            self._app_key(app)
-            for app in self.category_manager.unknown_apps
-        }
+    def _update_pending_apps(self, now):
+        new_apps = {app for app in self.category_manager.unknown_apps if self._app_devices(app)}
+        unknown_keys = {self._app_key(app) for app in new_apps}
         self._active_category_confirmations = {
             key: item
             for key, item in self._active_category_confirmations.items()
@@ -557,7 +593,7 @@ class SceneAwPlugin(Star):
         }
         if not self._new_app_batch:
             self._new_app_batch_last_added_at = None
-        if new_apps and self.category_state.get("initialized"):
+        if self.category_state.get("initialized"):
             suggestions = self.category_state.get("suggestions", [])
             self.category_state = self.category_manager.dashboard_state()
             remaining = self.category_manager.unknown_apps
@@ -566,14 +602,15 @@ class SceneAwPlugin(Star):
                 for item in suggestions
                 if item.get("app") in remaining
             ]
-            logger.info(
-                "[scene_aw] new applications discovered: %s",
-                ", ".join(sorted(new_apps)),
-            )
+            self.category_state["initialized"] = True
             self._queue_new_unknown_apps(new_apps, now)
 
-        await self._maybe_send_new_app_notification(now)
-
+    async def _apply_scan(
+        self,
+        data: dict[str, list[dict[str, Any]]],
+        now: datetime,
+        force_scene_reason: str | None = None,
+    ):
         self._update_focus(data.get("window", []), now)
         was_afk = self.state.afk
         self._update_afk(data.get("afk", []))
@@ -801,6 +838,12 @@ class SceneAwPlugin(Star):
             for item in suggestions
             if str(item.get("app", "")).strip()
         }
+        # A slow classification may outlive a center outage or a manual assignment.
+        await self.category_manager.reload_categories()
+        apps = [app for app in apps if app in self.category_manager.unknown_apps and self._app_devices(app)]
+        if not apps:
+            return
+        device_names = sorted({name for app in apps for name in self._app_devices(app)})
         items = []
         confirmations: dict[str, dict[str, Any]] = {}
         pending_suggestions: list[dict[str, Any]] = []
@@ -812,7 +855,13 @@ class SceneAwPlugin(Star):
             suggestion_text = (
                 f"{category}（{confidence:.0%}）" if valid else "暂无"
             )
-            items.append(f"{index}. {app}\n   建议：{suggestion_text}")
+            sources = self._app_devices(app)
+            show_source = (
+                "{device}" not in self.new_app_notification_template
+                or set(sources) != set(device_names)
+            )
+            suffix = f" · {'、'.join(sources)}" if sources and show_source else ""
+            items.append(f"{index}. {app}{suffix}\n   建议：{suggestion_text}")
             confirmations[self._app_key(app)] = {
                 "app": app,
                 "suggested_category": category if valid else None,
@@ -831,6 +880,7 @@ class SceneAwPlugin(Star):
         )
         try:
             message = template.format(
+                device="、".join(device_names),
                 count=len(apps),
                 items="\n\n".join(items),
                 categories="、".join(self.category_manager.main_categories),
@@ -865,7 +915,8 @@ class SceneAwPlugin(Star):
             key = self._app_key(app)
             self._notified_apps.add(key)
             self._new_app_batch.pop(key, None)
-        self._new_app_batch_last_added_at = None
+        if not self._new_app_batch:
+            self._new_app_batch_last_added_at = None
         self._save_notified_apps()
         logger.info(
             "[scene_aw] new app notification sent: apps=%s",
@@ -975,6 +1026,12 @@ class SceneAwPlugin(Star):
         payload: dict[str, Any] = {
             "updated_at": self.state.updated_at.isoformat(),
         }
+        if self.gateway.primary and len(self.gateway.devices) > 1:
+            payload["device"] = self.gateway.primary.label
+            payload["other_active"] = [
+                d.label for d in self.gateway.devices
+                if d is not self.gateway.primary and d.status == "ACTIVE" and not d.error
+            ]
         if primary:
             payload["primary_scene"] = {
                 "name": primary.name,
@@ -1013,6 +1070,10 @@ class SceneAwPlugin(Star):
             "仅作背景参考；与当前话题无关时不要提及：",
         ]
 
+        if payload.get("device"):
+            lines.append(f"主设备：{payload['device']}")
+        if payload.get("other_active"):
+            lines.append("其他活跃设备：" + "、".join(payload["other_active"]))
         updated_at = payload.get("updated_at")
         if updated_at:
             try:
@@ -1114,6 +1175,7 @@ class SceneAwPlugin(Star):
         offline = self.state.aw_status == "OFFLINE"
         return json.dumps(
             {
+                **self._device_state(),
                 "aw_status": self.state.aw_status,
                 "afk": self.state.afk,
                 "primary_scene": None if offline else self.state.primary_scene,
@@ -1227,27 +1289,6 @@ class SceneAwPlugin(Star):
         }
         return True
 
-    @staticmethod
-    def _latest_event_at(
-        data: dict[str, list[dict[str, Any]]],
-    ) -> datetime | None:
-        latest = None
-        for events in data.values():
-            for event in events:
-                value = event.get("timestamp")
-                if not value:
-                    continue
-                try:
-                    at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                    if at.tzinfo is None:
-                        at = at.replace(tzinfo=timezone.utc)
-                    at += timedelta(seconds=float(event.get("duration") or 0))
-                except (TypeError, ValueError):
-                    continue
-                if latest is None or at > latest:
-                    latest = at
-        return latest
-
     def _record_recent_activities(
         self,
         data: dict[str, list[dict[str, Any]]],
@@ -1313,13 +1354,36 @@ class SceneAwPlugin(Star):
         self.recent_activities.sort(
             key=lambda item: item.get("timestamp") or ""
         )
-        if len(self.recent_activities) > 100:
-            self.recent_activities = self.recent_activities[-100:]
+        self._prune_recent_activities(datetime.now(timezone.utc))
+
+    @staticmethod
+    def _recent_activity_interval(item):
+        start = datetime.fromisoformat(str(item["timestamp"]).replace("Z", "+00:00"))
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        return start, start + timedelta(seconds=float(item.get("duration_seconds") or 0))
+
+    def _prune_recent_activities(self, now: datetime) -> None:
+        cutoff = now - timedelta(minutes=60)
+        retained = []
+        for item in self.recent_activities:
+            try:
+                start, end = self._recent_activity_interval(item)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if end >= cutoff and start <= now:
+                retained.append(item)
+        self.recent_activities = retained
 
     def _aggregated_recent_activities(self) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(minutes=60)
+        self._prune_recent_activities(now)
         by_app: dict[str, dict[str, Any]] = {}
 
         for item in self.recent_activities:
+            start, end = self._recent_activity_interval(item)
+            duration = max(0.0, (min(end, now) - max(start, cutoff)).total_seconds())
             app = str(item.get("app") or "--")
             key = app.casefold()
             current = by_app.get(key)
@@ -1327,16 +1391,12 @@ class SceneAwPlugin(Star):
             if current is None:
                 by_app[key] = {
                     **item,
-                    "duration_seconds": float(
-                        item.get("duration_seconds") or 0
-                    ),
+                    "duration_seconds": duration,
                     "event_count": 1,
                 }
                 continue
 
-            current["duration_seconds"] += float(
-                item.get("duration_seconds") or 0
-            )
+            current["duration_seconds"] += duration
             current["event_count"] += 1
 
             if str(item.get("timestamp") or "") >= str(
@@ -1933,6 +1993,44 @@ class SceneAwPlugin(Star):
             )
             return True
 
+    async def update_device(self):
+        payload = await request.json(default={})
+        try:
+            if not isinstance(payload, dict):
+                raise ValueError("无效的设备设置")
+            self.gateway.edit(payload)
+        except (ValueError, TypeError, AttributeError):
+            return error_response("请检查设备名称、地址和优先级")
+        return json_response({"saved": True})
+
+    def _device_state(self):
+        primary = self.gateway.primary
+        return {
+            "center_online": self.gateway.center_online,
+            "primary_device": primary.label if primary else None,
+            "devices": [
+                {"name": d.label, "status": d.status, "priority": d.priority,
+                 "connected": not d.error and d.cursor is not None}
+                for d in self.gateway.devices
+            ],
+        }
+
+    async def activity_summary(self):
+        try:
+            today = datetime.now(SHANGHAI).date()
+            end = date.fromisoformat(request.query.get("end", today.isoformat()))
+            days = int(request.query.get("days", "7"))
+            if not 1 <= days <= 31 or end > today or end.year < 1970:
+                raise ValueError
+        except (ValueError, OverflowError):
+            return error_response("Expected days=1..31 and end=YYYY-MM-DD no later than today")
+        try:
+            result = await self.gateway.summary(days, end, request.query.get("device", ""))
+            return json_response(result)
+        except Exception:
+            logger.exception("[scene_aw] history summary failed")
+            return error_response("ActivityWatch summary unavailable", status_code=503)
+
     async def dashboard_state(self):
         # 即使某些环境下 __init__ 没拿到 running loop，
         # 打开页面时也能确保扫描器启动。
@@ -1948,6 +2046,12 @@ class SceneAwPlugin(Star):
 
         return json_response(
             {
+                **self._device_state(),
+                "device_settings": [
+                    {**d.settings(),"primary": d is self.gateway.primary,
+                     "status":d.status, "connected":not d.error and d.cursor is not None}
+                    for d in self.gateway.devices
+                ],
                 "health": {
                     "running": (
                         self._scan_task is not None
@@ -1966,14 +2070,11 @@ class SceneAwPlugin(Star):
                 "scene": {
                     "primary_scene": primary_scene,
                     "threads": threads,
-                    "category_profile": raw.get("category_profile", {}),
-                    "scene_updated_at": raw.get("scene_updated_at"),
-                    "profile_window_seconds": int(
-                        self.config.get(
-                            "scene_profile_window_seconds",
-                            300,
-                        )
+                    "category_profile": self.scene_detector.current_profile(
+                        now, window_seconds=3600
                     ),
+                    "scene_updated_at": raw.get("scene_updated_at"),
+                    "profile_window_seconds": 3600,
                     "current_focus": current_focus,
                     "communication": self.communication_state,
                     "signals": {
@@ -1984,12 +2085,15 @@ class SceneAwPlugin(Star):
                 "previous_scene": self.previous_scene,
                 "last_llm": self.last_llm,
                 "categories": self.category_state,
-                "recent_activities": self._aggregated_recent_activities()[:30],
+                "recent_activities": self._aggregated_recent_activities(),
             }
         )
 
     async def terminate(self):
         self._stopping = True
+        if self._category_task:
+            self._category_task.cancel()
+            await asyncio.gather(self._category_task, return_exceptions=True)
 
         if self._scan_task:
             self._scan_task.cancel()

@@ -64,3 +64,31 @@ class ActivityWatchClient:
                 "limit": limit,
             },
         )
+
+    async def get_settings(self):
+        return await self._get("/api/0/settings")
+
+    async def latest(self, bucket):
+        from urllib.parse import quote
+
+        return await self._get(
+            f"/api/0/buckets/{quote(bucket, safe='')}/events", {"limit": 1}
+        )
+
+    async def active_windows(self, window, afk, days):
+        import json
+
+        return await self._post(
+            "/api/0/query/",
+            {
+                "timeperiods": [
+                    f"{start.isoformat()}/{end.isoformat()}" for start, end in days
+                ],
+                "query": [
+                    f"w = query_bucket({json.dumps(window)});",
+                    f"a = query_bucket({json.dumps(afk)});",
+                    'a = filter_keyvals(a, "status", ["not-afk"]);',
+                    "RETURN = filter_period_intersect(w, a);",
+                ],
+            },
+        )

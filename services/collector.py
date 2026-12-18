@@ -8,7 +8,8 @@ from .aw_client import ActivityWatchClient
 
 
 class ActivityCollector:
-    def __init__(self, aw: ActivityWatchClient):
+    def __init__(self, aw: ActivityWatchClient, hostname: str = ""):
+        self.hostname = hostname.casefold()
         self.aw = aw
         self.buckets: dict[str, list[str]] = {}
 
@@ -25,13 +26,22 @@ class ActivityCollector:
         }
 
         for bucket_id, meta in raw.items():
+            if self.hostname and (
+                str(meta.get("hostname", "")).casefold() != self.hostname
+                or "-synced-from-" in bucket_id
+            ):
+                continue
             bucket_type = meta.get("type", "")
             client = meta.get("client", "")
 
-            if client == "aw-watcher-window":
+            if bucket_type == "enrichment-snapshot":
+                groups["enhanced_snapshot"].append(bucket_id)
+            elif client == "aw-watcher-enhanced" or bucket_id.startswith("aw-watcher-enhanced_"):
+                groups["enhanced"].append(bucket_id)
+            elif client == "aw-watcher-window" or bucket_type == "currentwindow":
                 groups["window"].append(bucket_id)
 
-            elif client == "aw-watcher-afk":
+            elif client == "aw-watcher-afk" or bucket_type == "afkstatus":
                 groups["afk"].append(bucket_id)
 
             elif bucket_type == "web.tab.current" or client == "aw-client-web":
@@ -39,12 +49,6 @@ class ActivityCollector:
 
             elif bucket_type == "app.editor.activity":
                 groups["editor"].append(bucket_id)
-
-            elif bucket_type == "enrichment-snapshot":
-                groups["enhanced_snapshot"].append(bucket_id)
-
-            elif client == "aw-watcher-enhanced":
-                groups["enhanced"].append(bucket_id)
 
         self.buckets = {
             name: ids
@@ -58,6 +62,8 @@ class ActivityCollector:
         self,
         start: datetime,
         end: datetime,
+        *,
+        window_start: datetime | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
 
         jobs = []
@@ -69,7 +75,7 @@ class ActivityCollector:
                 jobs.append(
                     self.aw.get_events(
                         bucket_id,
-                        start,
+                        window_start if group in {"window", "afk"} and window_start is not None else start,
                         end,
                     )
                 )
@@ -89,6 +95,8 @@ class ActivityCollector:
 
         for group, result in zip(keys, results):
             if isinstance(result, Exception):
+                if group in {"window", "afk"}:
+                    raise ConnectionError(f"{group} fetch failed") from result
                 continue
 
             merged[group].extend(result)
