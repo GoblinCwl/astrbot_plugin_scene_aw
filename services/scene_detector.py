@@ -57,11 +57,14 @@ class SceneDetector:
             if interval is None:
                 continue
             source_key = (
-                ("id", event.get("id"))
+                ("id", event.get("_bucket"), event.get("id"))
                 if event.get("id") is not None
                 else ("event", interval[0], "afk")
             )
             previous = self._afk_by_source.get(source_key)
+            # AW clips an ongoing heartbeat to the incremental query window.
+            if previous:
+                interval = (min(previous[0], interval[0]), max(previous[1], interval[1]))
             if previous == interval:
                 continue
             if previous is not None:
@@ -81,13 +84,15 @@ class SceneDetector:
             payload = event.get("data") or {}
             app = str(payload.get("app") or "--")
             title = str(payload.get("title") or "--")
-            key = (interval[0], interval[1], app, title)
             source_key = (
-                ("id", event.get("id"))
+                ("id", event.get("_bucket"), event.get("id"))
                 if event.get("id") is not None
                 else ("event", interval[0], app, title)
             )
             previous = self._samples_by_source.get(source_key)
+            if previous:
+                interval = (min(previous["start"], interval[0]), max(previous["end"], interval[1]))
+            key = (interval[0], interval[1], app, title)
             if previous and previous["key"] == key:
                 continue
             if previous is not None:

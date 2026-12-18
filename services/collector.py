@@ -71,7 +71,7 @@ class ActivityCollector:
 
         for group, bucket_ids in self.buckets.items():
             for bucket_id in bucket_ids:
-                keys.append(group)
+                keys.append((group, bucket_id))
                 jobs.append(
                     self.aw.get_events(
                         bucket_id,
@@ -93,12 +93,14 @@ class ActivityCollector:
             for name in self.buckets
         }
 
-        for group, result in zip(keys, results):
+        for (group, bucket_id), result in zip(keys, results):
             if isinstance(result, Exception):
                 if group in {"window", "afk"}:
                     raise ConnectionError(f"{group} fetch failed") from result
                 continue
 
+            if group in {"window", "afk"}:
+                result = [dict(event, _bucket=bucket_id) for event in result]
             merged[group].extend(result)
 
         for events in merged.values():

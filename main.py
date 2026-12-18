@@ -17,7 +17,8 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 from astrbot.core.agent.message import TextPart
 
-from .services.activity_gateway import SHANGHAI, Gateway, interval, stamp, window_host
+from .services.activity_gateway import SHANGHAI, Gateway, interval, recent_summary, stamp, window_host
+from .services.parallel_scenes import ParallelScenes
 from .services.app_web_lookup import AppWebLookup
 from .services.aw_client import ActivityWatchClient
 from .services.category_classifier import (
@@ -223,7 +224,7 @@ class SceneAwPlugin(Star):
             "apps": [],
         }
 
-        self.recent_activities: list[dict[str, Any]] = []
+        self.parallel_scenes = ParallelScenes()
         self.enhanced_context_events: dict[
             tuple[str, Any],
             dict[str, Any],
@@ -334,6 +335,10 @@ class SceneAwPlugin(Star):
             if d.name.casefold() in sources and d.mode != "ignored"
         ]
 
+    def _reclassify_devices(self):
+        for detector in self._device_detectors.values():
+            detector.reclassify(self.category_manager.category_for_app)
+
     async def _refresh_center(self):
         settings, buckets = await asyncio.gather(
             self.aw.get_settings(), self.aw.get_buckets()
@@ -344,8 +349,7 @@ class SceneAwPlugin(Star):
         if not self.gateway.center_online or rules != self.gateway.cached_rules:
             self.category_manager.load_settings(rules)
             self.gateway.cached_rules = rules
-            for detector in self._device_detectors.values():
-                detector.reclassify(self.category_manager.category_for_app)
+            self._reclassify_devices()
         self.gateway.center_online = True
         now = datetime.now(timezone.utc)
         for device in list(self.gateway.devices):
@@ -401,9 +405,7 @@ class SceneAwPlugin(Star):
                 self.category_manager.dashboard_state()
             )
             self.category_state["initialized"] = False
-            self.scene_detector.reclassify(
-                self.category_manager.category_for_app
-            )
+            self._reclassify_devices()
 
             provider_id = str(
                 self.config.get(
@@ -469,9 +471,7 @@ class SceneAwPlugin(Star):
 
                 # 根据写回后的真实 AW Categories 重新计算。
                 self.category_manager._reclassify_apps()
-                self.scene_detector.reclassify(
-                    self.category_manager.category_for_app
-                )
+                self._reclassify_devices()
 
                 self.category_state = (
                     self.category_manager.dashboard_state()
@@ -524,6 +524,15 @@ class SceneAwPlugin(Star):
                 for device in devices:
                     if device.mode == "active" and not device.error:
                         self._observe(device, device.data.get("window", []))
+                        key = device.name.casefold()
+                        if key not in self._device_detectors:
+                            self._device_detectors[key] = deepcopy(self._empty_detector)
+                        self._device_detectors[key].add_events(
+                            window_events=device.data.get("window", []),
+                            afk_events=device.data.get("afk", []),
+                            category_for_app=self.category_manager.category_for_app,
+                            now=now,
+                        )
                 self.bucket_count = sum(len(ids) for d in devices for ids in d.collector.buckets.values())
                 if primary is None:
                     self.state.afk = any(d.status == "AFK" and not d.error for d in devices)
@@ -544,22 +553,23 @@ class SceneAwPlugin(Star):
                         elif not startup_scene_pending:
                             reason = None
                         self._scene_device = primary
-                        device_key = primary.name.casefold()
-                        if device_key not in self._device_detectors:
-                            self._device_detectors[device_key] = deepcopy(self._empty_detector)
-                        self.scene_detector = self._device_detectors[device_key]
+                        self.scene_detector = self._device_detectors[primary.name.casefold()]
                         self.state.current_focus = None
                         self._clear_current_scene_for_afk(now)
                         self.enhanced_context_events.clear()
-                        self.recent_activities.clear()
                     self.state.aw_status = "ACTIVE"
-                    self._record_recent_activities(primary.data)
                     attempted = await self._apply_scan(
                         data=primary.data, now=now,
                         force_scene_reason="startup" if startup_scene_pending else reason,
                     )
                     if attempted:
                         startup_scene_pending = False
+                if self.state.primary_scene and self.scene_llm_prompt and self.config.get("scene_llm_provider_id"):
+                    await self.parallel_scenes.update(
+                        self.gateway, self._device_detectors, self.scene_interpreter, now, logger
+                    )
+                else:
+                    self.parallel_scenes.threads.clear()
                 self.state.last_scan_at = now
                 self.state.updated_at = now
             except asyncio.CancelledError:
@@ -619,14 +629,6 @@ class SceneAwPlugin(Star):
         elif was_afk and not self.state.afk:
             force_scene_reason = "returned_from_afk"
         self._update_enhanced_context(data, now)
-
-        if self.state.aw_status != "OFFLINE":
-            self.scene_detector.add_events(
-                window_events=data.get("window", []),
-                afk_events=data.get("afk", []),
-                category_for_app=self.category_manager.category_for_app,
-                now=now,
-            )
 
         self.state.category_profile = self.scene_detector.current_profile(now)
         self.communication_state = self.scene_detector.communication_summary(
@@ -1039,7 +1041,7 @@ class SceneAwPlugin(Star):
             }
             payload["secondary_scenes"] = [
                 item.name
-                for item in self.state.semantic_threads
+                for item in self._visible_threads()
                 if item.role == "secondary"
             ]
 
@@ -1149,9 +1151,7 @@ class SceneAwPlugin(Star):
             )
 
     def _refresh_category_state_after_assignment(self, app: str) -> None:
-        self.scene_detector.reclassify(
-            self.category_manager.category_for_app
-        )
+        self._reclassify_devices()
         new_state = self.category_manager.dashboard_state()
         app_key = self._app_key(app)
         new_state["suggestions"] = [
@@ -1182,7 +1182,7 @@ class SceneAwPlugin(Star):
                 "scenes": (
                     []
                     if offline
-                    else [item.to_dict() for item in self.state.semantic_threads]
+                    else [item.to_dict() for item in self._visible_threads()]
                 ),
                 "current_focus": None if offline else self.state.current_focus,
                 "updated_at": self.state.updated_at.isoformat(),
@@ -1289,129 +1289,9 @@ class SceneAwPlugin(Star):
         }
         return True
 
-    def _record_recent_activities(
-        self,
-        data: dict[str, list[dict[str, Any]]],
-    ) -> None:
-        existing = {}
-        for item in self.recent_activities:
-            event_id = item.get("event_id")
-            key = (
-                ("id", event_id)
-                if event_id is not None
-                else (
-                    "event",
-                    item.get("timestamp"),
-                    item.get("app"),
-                    item.get("title"),
-                )
-            )
-            existing[key] = item
-
-        for event in data.get("window", []):
-            payload = event.get("data") or {}
-            app = str(payload.get("app") or "--")
-            title = str(payload.get("title") or "--")
-            timestamp = event.get("timestamp")
-            event_id = event.get("id")
-            key = (
-                ("id", event_id)
-                if event_id is not None
-                else ("event", timestamp, app, title)
-            )
-
-            if not timestamp:
-                continue
-
-            current = existing.get(key)
-            if current is not None:
-                current.update({
-                    "timestamp": timestamp,
-                    "duration_seconds": max(
-                        0.0,
-                        float(event.get("duration") or 0),
-                    ),
-                    "app": app,
-                    "title": title,
-                    "category": self.category_manager.category_for_app(app),
-                })
-                continue
-
-            item = {
-                "event_id": event_id,
-                "timestamp": timestamp,
-                "duration_seconds": max(
-                    0.0,
-                    float(event.get("duration") or 0),
-                ),
-                "app": app,
-                "title": title,
-                "category": self.category_manager.category_for_app(app),
-            }
-            self.recent_activities.append(item)
-            existing[key] = item
-
-        self.recent_activities.sort(
-            key=lambda item: item.get("timestamp") or ""
-        )
-        self._prune_recent_activities(datetime.now(timezone.utc))
-
-    @staticmethod
-    def _recent_activity_interval(item):
-        start = datetime.fromisoformat(str(item["timestamp"]).replace("Z", "+00:00"))
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        return start, start + timedelta(seconds=float(item.get("duration_seconds") or 0))
-
-    def _prune_recent_activities(self, now: datetime) -> None:
-        cutoff = now - timedelta(minutes=60)
-        retained = []
-        for item in self.recent_activities:
-            try:
-                start, end = self._recent_activity_interval(item)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                continue
-            if end >= cutoff and start <= now:
-                retained.append(item)
-        self.recent_activities = retained
-
-    def _aggregated_recent_activities(self) -> list[dict[str, Any]]:
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(minutes=60)
-        self._prune_recent_activities(now)
-        by_app: dict[str, dict[str, Any]] = {}
-
-        for item in self.recent_activities:
-            start, end = self._recent_activity_interval(item)
-            duration = max(0.0, (min(end, now) - max(start, cutoff)).total_seconds())
-            app = str(item.get("app") or "--")
-            key = app.casefold()
-            current = by_app.get(key)
-
-            if current is None:
-                by_app[key] = {
-                    **item,
-                    "duration_seconds": duration,
-                    "event_count": 1,
-                }
-                continue
-
-            current["duration_seconds"] += duration
-            current["event_count"] += 1
-
-            if str(item.get("timestamp") or "") >= str(
-                current.get("timestamp") or ""
-            ):
-                current.update({
-                    "timestamp": item.get("timestamp"),
-                    "title": item.get("title"),
-                    "category": item.get("category"),
-                })
-
-        return sorted(
-            by_app.values(),
-            key=lambda item: item.get("timestamp") or "",
-            reverse=True,
+    def _visible_threads(self):
+        return self.parallel_scenes.visible(
+            self.gateway, self.state.semantic_threads, self.scene_interpreter.max_scenes
         )
 
     def _update_afk(
@@ -1559,9 +1439,7 @@ class SceneAwPlugin(Star):
                     threshold,
                 )
                 self.category_manager._reclassify_apps()
-                self.scene_detector.reclassify(
-                    self.category_manager.category_for_app
-                )
+                self._reclassify_devices()
 
                 new_state = self.category_manager.dashboard_state()
                 remaining = {
@@ -1710,9 +1588,7 @@ class SceneAwPlugin(Star):
                     web_threshold,
                 )
                 self.category_manager._reclassify_apps()
-                self.scene_detector.reclassify(
-                    self.category_manager.category_for_app
-                )
+                self._reclassify_devices()
 
                 by_app = {
                     str(item.get("app", "")): item
@@ -2039,7 +1915,8 @@ class SceneAwPlugin(Star):
         now = datetime.now(timezone.utc)
         raw = self.state.to_dict()
 
-        threads = raw.get("semantic_threads", [])
+        threads = [item.to_dict() for item in self._visible_threads()]
+        recent, profile = recent_summary(self.gateway.devices, self._device_detectors, now)
         current_focus = raw.get("current_focus")
 
         primary_scene = raw.get("primary_scene")
@@ -2070,9 +1947,7 @@ class SceneAwPlugin(Star):
                 "scene": {
                     "primary_scene": primary_scene,
                     "threads": threads,
-                    "category_profile": self.scene_detector.current_profile(
-                        now, window_seconds=3600
-                    ),
+                    "category_profile": profile,
                     "scene_updated_at": raw.get("scene_updated_at"),
                     "profile_window_seconds": 3600,
                     "current_focus": current_focus,
@@ -2085,7 +1960,7 @@ class SceneAwPlugin(Star):
                 "previous_scene": self.previous_scene,
                 "last_llm": self.last_llm,
                 "categories": self.category_state,
-                "recent_activities": self._aggregated_recent_activities(),
+                "recent_activities": recent,
             }
         )
 

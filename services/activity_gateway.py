@@ -170,6 +170,65 @@ def history_pairs(buckets, devices, device):
                 yield window, pair["afk"][0]
 
 
+def credited_spans(intervals):
+    """Intervals are ranked in gateway order, with smaller ranks winning ties."""
+    starts, edges = defaultdict(list), set()
+    for index, (rank, a, b, value) in enumerate(intervals):
+        if a < b:
+            starts[a].append((rank, b, index, value))
+            edges.update((a, b))
+    heap = []
+    points = sorted(edges)
+    for a, b in zip(points, points[1:]):
+        for item in starts.get(a, ()):
+            heapq.heappush(heap, item)
+        while heap and heap[0][1] <= a:
+            heapq.heappop(heap)
+        if heap:
+            yield a, b, heap[0][3]
+
+
+def recent_summary(devices, detectors, now):
+    cutoff = now - timedelta(hours=1)
+    intervals = []
+    for rank, device in enumerate(devices):
+        detector = detectors.get(device.name.casefold())
+        if device.mode != "active" or detector is None:
+            continue
+        # Keep previously observed time even when the device has since gone offline.
+        away = sorted(detector.afk_intervals)
+        for sample in detector.samples:
+            if re.split(r"[/\\]", sample["app"])[-1].casefold() == "lockapp.exe":
+                continue
+            start, end = max(cutoff, sample["start"]), min(now, sample["end"])
+            for left, right in away:
+                if left >= end or start >= end:
+                    break
+                if right <= start:
+                    continue
+                if start < left:
+                    intervals.append((rank, start, left, (rank, sample)))
+                start = max(start, right)
+            if start < end:
+                intervals.append((rank, start, end, (rank, sample)))
+
+    apps, seen, categories = {}, set(), defaultdict(float)
+    for a, b, (rank, sample) in credited_spans(intervals):
+        duration = (b - a).total_seconds()
+        categories[sample["category"]] += duration
+        row = apps.setdefault(sample["app"].casefold(), {"duration_seconds": 0, "event_count": 0})
+        row["duration_seconds"] += duration
+        source = sample["source_key"]
+        if (rank, source) not in seen:
+            seen.add((rank, source))
+            row["event_count"] += 1
+        row.update(app=sample["app"], title=sample["title"], category=sample["category"],
+                   timestamp=stamp(a), event_id=source[-1] if source[0] == "id" else None)
+    total = sum(categories.values())
+    rows = sorted(apps.values(), key=lambda row: row["timestamp"], reverse=True)
+    return rows, {name: seconds / total for name, seconds in categories.items()}
+
+
 def aggregate(days, batches, categories):
     rules = []
     for c in sorted(categories, key=lambda c: -len(c["name"])):
@@ -183,8 +242,7 @@ def aggregate(days, batches, categories):
     totals = {}
     daily = []
     for i, (begin, end) in enumerate(days):
-        # Split at every boundary, credit each span to one device only.
-        starts, edges = defaultdict(list), set()
+        intervals = []
         for rank, rows in enumerate(batches):
             for event in rows[i]:
                 app = event["data"].get("app") or ""
@@ -193,18 +251,9 @@ def aggregate(days, batches, categories):
                 a, b = interval(event)
                 a, b = max(a, begin), min(b, end)
                 if b > a:
-                    starts[a].append((rank, b, app))
-                    edges.update((a, b))
-        heap, seconds = [], 0
-        points = sorted(edges)
-        for a, b in zip(points, points[1:]):
-            for item in starts.get(a, ()):
-                heapq.heappush(heap, item)
-            while heap and heap[0][1] <= a:
-                heapq.heappop(heap)
-            if not heap:
-                continue
-            app = heap[0][2]
+                    intervals.append((rank, a, b, app))
+        seconds = 0
+        for a, b, app in credited_spans(intervals):
             duration = (b - a).total_seconds()
             seconds += duration
             totals[app] = totals.get(app, 0) + duration
